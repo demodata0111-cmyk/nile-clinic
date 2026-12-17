@@ -1,0 +1,6 @@
+node_modules/
+data/
+cloudflared.exe
+*.log
+*.zip
+.DS_Store

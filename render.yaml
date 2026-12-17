@@ -1,0 +1,14 @@
+# Render Blueprint — Nile Clinic prototype
+# استخدمه من Render: New + -> Blueprint، أو اعمله Web Service يدوي بنفس الإعدادات.
+services:
+  - type: web
+    name: nile-clinic
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: DATA_DIR
+        value: /tmp/nile-data
