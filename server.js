@@ -629,20 +629,21 @@ async function handleApi(req, res, url) {
       const pt = patientById(id) || {};
       return String(pt.name || '').trim().split(/\s+/)[0] || '—';
     };
-    const rows = activeDoctors()
-      .filter(d => (d.days || []).includes(wd))
-      .map(d => {
-        const q = queueState(d.id, today);
-        return {
-          id: d.id, name: d.name, room: d.room || '', color: d.color || '#0f766e',
-          serving: q.serving ? { no: q.serving.queueNo, name: firstName(q.serving.patientId) } : null,
-          next: q.waiting.length ? { no: q.waiting[0].queueNo, name: firstName(q.waiting[0].patientId) } : null,
-          waiting: q.waiting.length,
-          done: q.done.length
-        };
-      })
-      .filter(x => x.serving || x.waiting || x.done);
-    return sendJson(res, 200, { clinic: CLINIC_NAME, today, day: dayLabel(today), now: nowHM(), doctors: rows });
+    const build = d => {
+      const q = queueState(d.id, today);
+      return {
+        id: d.id, name: d.name, room: d.room || '', color: d.color || '#0f766e',
+        working: (d.days || []).includes(wd),
+        serving: q.serving ? { no: q.serving.queueNo, name: firstName(q.serving.patientId) } : null,
+        next: q.waiting.length ? { no: q.waiting[0].queueNo, name: firstName(q.waiting[0].patientId) } : null,
+        waiting: q.waiting.length,
+        done: q.done.length
+      };
+    };
+    const list = activeDoctors().map(build);
+    const want = clean(url.searchParams.get('doc'), 40);
+    const doctor = want ? (list.find(x => x.id === want) || null) : null;
+    return sendJson(res, 200, { clinic: CLINIC_NAME, today, day: dayLabel(today), now: nowHM(), doctor, doctors: list });
   }
 
   /* ---------- ملفات الروشتات (بجلسة بس) ---------- */
@@ -2003,30 +2004,35 @@ const DISPLAY_HTML = `<!doctype html>
 <title>عيادة النيل — شاشة الانتظار</title>
 <style>${BASE_CSS}
 html,body{height:100%;overflow:hidden;background:#062b29;color:#fff}
-#app{height:100vh;display:flex;flex-direction:column;padding:1.6vmin 2vmin;gap:1.4vmin}
+#app{height:100vh;display:flex;flex-direction:column;padding:1.8vmin 2.2vmin;gap:1.4vmin}
 .dh{display:flex;align-items:center;justify-content:space-between;gap:2vmin;flex:0 0 auto}
-.dh .cn{font-size:clamp(16px,2.4vmin,34px);font-weight:800}
-.dh .cd{font-size:clamp(12px,1.5vmin,20px);color:#9fd3cc;margin-top:.3vmin}
-.dh .clk{font-size:clamp(22px,3.6vmin,56px);font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:.02em}
-.dg{flex:1;display:grid;gap:1.4vmin;min-height:0}
-.dc{background:#fff;color:#0f172a;border-radius:1.6vmin;padding:1.7vmin 1.9vmin;display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.dc .top{display:flex;align-items:baseline;justify-content:space-between;gap:1vmin;flex:0 0 auto}
-.dc .dn{font-size:clamp(14px,2.1vmin,30px);font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dc .dr{font-size:clamp(11px,1.4vmin,19px);color:#64748b;font-weight:700;flex:0 0 auto}
-.dc .now{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.5vmin;min-height:0;text-align:center}
-.dc .num{font-size:clamp(52px,19vmin,250px);font-weight:900;line-height:.82;color:#0f766e;font-variant-numeric:tabular-nums}
-.dc .who{font-size:clamp(20px,4.4vmin,62px);font-weight:800;line-height:1.1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dc .lbl{font-size:clamp(10px,1.3vmin,16px);color:#64748b;font-weight:700}
-.dc .nx{flex:0 0 auto;border-top:2px dashed #e2e8e6;padding-top:1.1vmin;display:flex;align-items:center;justify-content:space-between;gap:1vmin}
-.dc .n2{font-size:clamp(18px,2.9vmin,42px);font-weight:800;font-variant-numeric:tabular-nums}
-.dc .nm{font-size:clamp(13px,1.9vmin,26px);color:#475569;font-weight:700}
-.dc.idle .who{color:#94a3b8;font-size:clamp(16px,2.8vmin,38px);font-weight:700}
+.dh .cn{font-size:clamp(15px,2.2vmin,32px);font-weight:800}
+.dh .cd{font-size:clamp(11px,1.4vmin,19px);color:#9fd3cc;margin-top:.3vmin}
+.dh .clk{font-size:clamp(22px,3.6vmin,56px);font-weight:800;font-variant-numeric:tabular-nums}
+.single{flex:1;display:flex;flex-direction:column;min-height:0;background:#fff;color:#0f172a;border-radius:2vmin;padding:2.6vmin 3vmin;overflow:hidden}
+.s-top{display:flex;justify-content:space-between;align-items:baseline;gap:2vmin;flex:0 0 auto}
+.s-name{font-size:clamp(26px,5.2vmin,92px);font-weight:900;line-height:1.05;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.s-room{font-size:clamp(15px,2.5vmin,42px);color:#64748b;font-weight:800;flex:0 0 auto}
+.s-now{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4vmin;min-height:0;text-align:center}
+.s-lbl{font-size:clamp(13px,2.1vmin,32px);color:#64748b;font-weight:700}
+.s-num{font-size:clamp(84px,33vmin,400px);font-weight:900;line-height:.8;color:#0f766e;font-variant-numeric:tabular-nums}
+.s-who{font-size:clamp(32px,8.6vmin,124px);font-weight:900;line-height:1.05;max-width:96%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.s-idle{font-size:clamp(24px,5vmin,84px);font-weight:800;color:#94a3b8;text-align:center;line-height:1.2}
+.s-nx{display:flex;justify-content:space-between;align-items:center;gap:2vmin;border-top:3px dashed #e2e8e6;padding-top:1.5vmin;font-size:clamp(15px,2.9vmin,50px);font-weight:800;color:#334155;flex:0 0 auto}
+.s-nx b{font-variant-numeric:tabular-nums;color:#0f172a}
+.s-nx .mut{color:#64748b;font-size:clamp(12px,2vmin,34px);font-weight:700}
+.pk{flex:1;display:flex;flex-direction:column;gap:1.4vmin;min-height:0}
+.pk-t{font-size:clamp(15px,2.5vmin,38px);font-weight:800;color:#9fd3cc;text-align:center;flex:0 0 auto}
+.pk-g{flex:1;display:grid;gap:1.5vmin;grid-template-columns:repeat(auto-fit,minmax(28vmin,1fr));grid-auto-rows:1fr;align-content:center;overflow:hidden;min-height:0}
+.pc{background:#fff;color:#0f172a;border-radius:1.8vmin;padding:2vmin 1.6vmin;text-align:center;cursor:pointer;display:flex;flex-direction:column;gap:.5vmin;justify-content:center;height:100%;min-height:14vmin;max-height:32vmin;align-self:center;width:100%}
+.pc:active{transform:scale(.99)}
+.pc .n{font-size:clamp(16px,2.9vmin,46px);font-weight:900;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pc .r{font-size:clamp(11px,1.6vmin,26px);color:#64748b;font-weight:700}
+.pc .w{font-size:clamp(11px,1.5vmin,24px);color:#0f766e;font-weight:800}
+.pc.off{opacity:.45}
 .df{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;color:#7fb8b0;font-size:clamp(10px,1.2vmin,15px)}
-.dg.n1{grid-template-columns:1fr}
-.dg.n2{grid-template-columns:repeat(2,1fr)}
-.dg.n3{grid-template-columns:repeat(3,1fr)}
-.dg.n4{grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(2,1fr)}
-.dg.nx{grid-template-columns:repeat(auto-fit,minmax(26vmin,1fr));grid-auto-rows:1fr}
+.df a{color:#9fd3cc;text-decoration:underline;cursor:pointer}
+.chg{font-size:clamp(10px,1.2vmin,17px);color:#7fb8b0;text-decoration:underline;cursor:pointer;display:inline-block;margin-top:.4vmin}
 .empty{flex:1;display:grid;place-items:center;text-align:center;color:#9fd3cc;font-size:clamp(18px,3vmin,40px);font-weight:700}
 .lock{position:fixed;inset:0;background:rgba(6,43,41,.97);display:none;place-items:center;padding:5vmin;z-index:20}
 .lock.on{display:grid}
@@ -2034,22 +2040,22 @@ html,body{height:100%;overflow:hidden;background:#062b29;color:#fff}
 .lock h2{font-size:clamp(16px,2.3vmin,26px)}
 .pin{display:flex;gap:10px;justify-content:center;direction:ltr;margin:18px 0}
 .pin input{width:56px;height:66px;text-align:center;font-size:26px;font-weight:700;border-radius:14px;border:1.5px solid #e2e8e6}
-.flash{animation:fl 1.1s ease}
-@keyframes fl{0%{background:#fef3c7}100%{background:#fff}}
-@media(max-width:900px){.dg.n3,.dg.n4{grid-template-columns:1fr;grid-template-rows:none}.dc .num{font-size:clamp(40px,13vmin,90px)}}
 </style>
 </head>
 <body>
 <div id="app"></div>
 <div class="lock" id="lock"><div class="box">
   <h2>شاشة الانتظار محتاجة تدخل بكود العيادة</h2>
-  <p class="small muted" style="margin:8px 0 0">الكود مرة واحدة بس، وهيفضل محفوظ على الجهاز.</p>
+  <p class="small muted" style="margin:8px 0 0">الكود مرة واحدة بس على كل جهاز، وبعدها بيفضل محفوظ.</p>
   <div class="pin" id="pinbox"><input inputmode="numeric" maxlength="1"><input inputmode="numeric" maxlength="1"><input inputmode="numeric" maxlength="1"><input inputmode="numeric" maxlength="1"></div>
   <div class="err" id="lerr"></div>
   <button class="btn block" id="loginbtn">دخول</button>
 </div></div>
 <script>
-const D = { token: localStorage.getItem('cl_display_token')||'', state:null, sig:'', baseMin:null, baseAt:0, err:'' };
+const qs = new URLSearchParams(location.search);
+const D = { token: localStorage.getItem('cl_display_token')||'', doc: qs.get('doc') || localStorage.getItem('cl_display_doc') || '',
+            state:null, sig:'', baseMin:null, baseAt:0, hintUntil:0 };
+if (qs.get('doc')) localStorage.setItem('cl_display_doc', qs.get('doc'));
 const $ = s => document.querySelector(s);
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const DAYS=['الأحد','الاتنين','التلات','الأربع','الخميس','الجمعة','السبت'];
@@ -2059,58 +2065,80 @@ function fmtDate(d){ const p=String(d||'').split('-'); return p.length===3 ? (p[
 function hmToMin(hm){ const p=String(hm||'0:0').split(':').map(Number); return (p[0]||0)*60+(p[1]||0); }
 function clockText(){
   if(D.baseMin==null) return '--:--';
-  const mins = D.baseMin + Math.floor((Date.now()-D.baseAt)/60000);
-  const m = ((mins%1440)+1440)%1440;
+  const m = (((D.baseMin + Math.floor((Date.now()-D.baseAt)/60000)) % 1440)+1440)%1440;
   return pad(Math.floor(m/60))+':'+pad(m%60);
 }
-function setLock(on){
-  const l=$('#lock');
-  if(on) l.classList.add('on'); else l.classList.remove('on');
+function setLock(on){ $('#lock').classList.toggle('on', !!on); }
+function head(extra){
+  const s=D.state||{};
+  return '<div class="dh"><div><div class="cn">'+esc(s.clinic||'عيادة النيل')+'</div>'+
+    '<div class="cd">'+esc(s.day||'')+' '+fmtDate(s.today)+' · شاشة الانتظار</div></div>'+
+    '<div style="text-align:left"><div class="clk" id="clk">'+clockText()+'</div>'+(extra||'')+'</div></div>';
 }
-function card(d){
+function foot(left){
+  const hint = Date.now()<D.hintUntil ? ' · اضغط F11 للشاشة الكاملة' : '';
+  return '<div class="df"><div>'+left+'</div><div>آخر تحديث '+clockText()+hint+'</div></div>';
+}
+function viewSingle(d){
   const idle = !d.serving;
-  const nx = d.next ? ('<div><div class="lbl">التالي</div><div class="n2">'+d.next.no+' · <span class="nm">'+esc(d.next.name)+'</span></div></div>')
-                    : '<div><div class="lbl">التالي</div><div class="nm">مفيش حد مستني</div></div>';
-  return '<div class="dc'+(idle?' idle':'')+'">'+
-    '<div class="top"><div class="dn">'+esc(d.name)+'</div><div class="dr">'+esc(d.room||'')+'</div></div>'+
-    '<div class="now">'+
-      (idle
-        ? '<div class="who">مفيش حد بيتكشف دلوقتي</div>'
-        : '<div class="lbl">بيتكشف دلوقتي</div><div class="num">'+d.serving.no+'</div><div class="who">'+esc(d.serving.name)+'</div>')+
+  const nx = d.next
+    ? 'التالي <b>'+d.next.no+'</b> · <span>'+esc(d.next.name)+'</span>'
+    : '<span class="mut">مفيش حد مستني بعده</span>';
+  return head('<div><a class="chg" id="chg">تغيير الدكتور</a></div>')+
+    '<div class="single">'+
+      '<div class="s-top"><div class="s-name">'+esc(d.name)+'</div><div class="s-room">'+esc(d.room||'')+'</div></div>'+
+      '<div class="s-now">'+
+        (idle
+          ? '<div class="s-idle">مفيش حد بيتكشف دلوقتي</div>'
+          : '<div class="s-lbl">بيتكشف دلوقتي</div><div class="s-num">'+d.serving.no+'</div><div class="s-who">'+esc(d.serving.name)+'</div>')+
+      '</div>'+
+      '<div class="s-nx"><div>'+nx+'</div><div class="mut">'+d.waiting+' مستني</div></div>'+
     '</div>'+
-    '<div class="nx">'+nx+'<div class="lbl">'+d.waiting+' مستني</div></div>'+
-  '</div>';
+    foot('');
 }
-function render(){
+function viewPicker(note){
+  const list=(D.state&&D.state.doctors)||[];
+  const cells=list.map(d=>'<div class="pc'+(d.working?'':' off')+'" data-doc="'+esc(d.id)+'">'+
+      '<div class="n">'+esc(d.name)+'</div>'+
+      '<div class="r">'+esc(d.room||'')+(d.working?'':' · مش شغال النهاردة')+'</div>'+
+      '<div class="w">'+(d.waiting?d.waiting+' مستني':'مفيش مستني')+'</div></div>').join('');
+  return head()+
+    '<div class="pk"><div class="pk-t">'+(note?esc(note):'اختار الدكتور اللي الشاشة دي هتعرضه')+'</div>'+
+    '<div class="pk-g">'+(cells||'<div class="empty">مفيش أطباء</div>')+'</div></div>'+
+    foot('الاختيار بيتحفظ على الجهاز ده');
+}
+function render(note){
   const s=D.state;
   if(!s){ $('#app').innerHTML='<div class="empty">جارٍ التحميل...</div>'; return; }
-  const list=s.doctors||[];
-  const n=Math.min(list.length,4);
-  const cls = list.length===0 ? 'nx' : list.length===1 ? 'n1' : list.length===2 ? 'n2' : list.length===3 ? 'n3' : list.length===4 ? 'n4' : 'nx';
-  const grid = list.length
-    ? '<div class="dg '+cls+'">'+list.map(card).join('')+'</div>'
-    : '<div class="empty">مفيش عيادة شغالة دلوقتي — الشاشة هتتحدث لوحدها</div>';
-  $('#app').innerHTML =
-    '<div class="dh"><div><div class="cn">'+esc(s.clinic||'')+'</div>'+
-      '<div class="cd">'+esc(s.day||'')+' '+fmtDate(s.today)+' · شاشة الانتظار</div></div>'+
-      '<div class="clk" id="clk">'+clockText()+'</div></div>'+
-    grid+
-    '<div class="df"><div>الاسم الأول بس — من غير أي بيانات شخصية</div><div id="upd">آخر تحديث '+clockText()+'</div></div>';
+  if(D.doc && s.doctor) $('#app').innerHTML=viewSingle(s.doctor);
+  else $('#app').innerHTML=viewPicker(note);
+  const chg=$('#chg');
+  if(chg) chg.addEventListener('click',()=>choose(''));
+  const g=$('.pk-g');
+  if(g) g.addEventListener('click',e=>{ const el=e.target.closest('[data-doc]'); if(el) choose(el.dataset.doc); });
   const c=$('#clk'); if(c) c.textContent=clockText();
+}
+function choose(id){
+  D.doc=id||'';
+  if(id) localStorage.setItem('cl_display_doc',id); else localStorage.removeItem('cl_display_doc');
+  try{ history.replaceState(null,'',id?('?doc='+encodeURIComponent(id)):location.pathname); }catch(e){}
+  D.sig=''; D.state=null; render(); load();
 }
 async function load(){
   if(!D.token){ setLock(true); return; }
   try{
-    const r=await fetch('/api/display/state',{headers:{'x-token':D.token}});
+    const r=await fetch('/api/display/state'+(D.doc?('?doc='+encodeURIComponent(D.doc)):''),{headers:{'x-token':D.token}});
     if(r.status===401){ setLock(true); return; }
     if(!r.ok) return;
     const j=await r.json();
     setLock(false);
     D.baseMin=hmToMin(j.now); D.baseAt=Date.now();
-    const sig=JSON.stringify(j.doctors)+'|'+j.day+'|'+j.today;
-    if(sig!==D.sig){ D.sig=sig; D.state=j; render(); }
-    else { const c=$('#clk'); if(c) c.textContent=clockText(); const u=$('#upd'); if(u) u.textContent='آخر تحديث '+clockText(); }
-  }catch(e){ /* الشبكة وقعت: نسيب آخر حالة معروضة زي ما هي */ }
+    let note='';
+    if(D.doc && !j.doctor){ D.doc=''; localStorage.removeItem('cl_display_doc'); try{ history.replaceState(null,'',location.pathname); }catch(e){} note='الدكتور ده مش موجود — اختار دكتور تاني'; }
+    const sig=JSON.stringify(j.doctors)+'|'+JSON.stringify(j.doctor)+'|'+j.now+'|'+D.doc;
+    if(sig!==D.sig){ D.sig=sig; D.state=j; render(note); }
+    else { const c=$('#clk'); if(c) c.textContent=clockText(); }
+  }catch(e){ /* الشبكة وقعت: نسيب آخر حالة معروضة */ }
 }
 async function doLogin(){
   const pin=[...document.querySelectorAll('#pinbox input')].map(i=>i.value).join('');
@@ -2130,6 +2158,7 @@ async function doLogin(){
     el.addEventListener('keydown',e=>{ if(e.key==='Backspace' && !el.value && i>0) ins[i-1].focus(); });
   });
   $('#loginbtn').addEventListener('click',doLogin);
+  D.hintUntil=Date.now()+10000;
   setInterval(load,5000);
   setInterval(()=>{ const c=$('#clk'); if(c) c.textContent=clockText(); },1000);
   load();
