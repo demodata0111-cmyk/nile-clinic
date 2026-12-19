@@ -278,6 +278,47 @@ function clean(s, max) { return String(s == null ? '' : s).trim().slice(0, max |
 
 /* ===================== منطق العيادة ===================== */
 function doctorById(id) { return db.doctors.find(d => d.id === id) || null; }
+function activeDoctors() { return db.doctors.filter(d => !d.archived); }
+function doctorUsage(id) {
+  const today = todayStr();
+  const appts = db.appointments.filter(a => a.doctorId === id);
+  return {
+    appointments: appts.length,
+    upcoming: appts.filter(a => a.status !== 'cancelled' && a.status !== 'done' && a.date >= today).length,
+    visits: db.visits.filter(v => v.doctorId === id).length
+  };
+}
+const DOC_COLORS = ['#0f766e', '#1d4ed8', '#b45309', '#7c3aed', '#be123c', '#0369a1', '#15803d', '#a16207'];
+function clampInt(v, lo, hi, dflt) {
+  const n = Number(v);
+  if (!isFinite(n) || v === '' || v === null) return dflt;
+  return Math.max(lo, Math.min(hi, Math.round(n)));
+}
+/** يتحقق من بيانات الدكتور الجاية من الشاشة ويرجع { doc } أو { error } */
+function sanitizeDoctor(b) {
+  const name = clean(b.name, 60);
+  if (name.length < 2) return { error: 'اكتب اسم الدكتور (حرفين على الأقل).' };
+  let days = Array.isArray(b.days) ? b.days.map(Number) : [];
+  days = Array.from(new Set(days.filter(n => Number.isInteger(n) && n >= 0 && n <= 6))).sort((a, c) => a - c);
+  if (!days.length) return { error: 'اختار يوم عمل واحد على الأقل.' };
+  const start = /^\d{1,2}:\d{2}$/.test(String(b.start || '')) ? String(b.start).padStart(5, '0') : '';
+  const end = /^\d{1,2}:\d{2}$/.test(String(b.end || '')) ? String(b.end).padStart(5, '0') : '';
+  if (!start || !end) return { error: 'حدد بداية ونهاية وقت العمل.' };
+  if (hmToMin(end) - hmToMin(start) < 10) return { error: 'نهاية العمل لازم تكون بعد بدايته.' };
+  const slotMinutes = clampInt(b.slotMinutes, 5, 120, docSlotMinutes({}));
+  const fee = (b.fee === '' || b.fee === null || b.fee === undefined) ? null : clampInt(b.fee, 0, 100000, null);
+  const color = /^#[0-9a-fA-F]{6}$/.test(String(b.color || '')) ? String(b.color)
+    : DOC_COLORS[db.doctors.length % DOC_COLORS.length];
+  return {
+    doc: {
+      name,
+      title: clean(b.title, 80),
+      specialty: clean(b.specialty, 40) || 'عام',
+      room: clean(b.room, 30),
+      days, start, end, slotMinutes, fee, color
+    }
+  };
+}
 function patientById(id) { return db.patients.find(p => p.id === id) || null; }
 function apptById(id) { return db.appointments.find(a => a.id === id) || null; }
 
@@ -288,14 +329,21 @@ function takenSlots(doctorId, date) {
   });
   return set;
 }
+function docSlotMinutes(d) {
+  const n = Number(d && d.slotMinutes);
+  if (n >= 5 && n <= 120) return Math.round(n);
+  const g = Number(db.settings && db.settings.slotMinutes);
+  return (g >= 5 && g <= 120) ? Math.round(g) : SLOT_MIN;
+}
 function slotsFor(doctorId, date) {
   const d = doctorById(doctorId);
-  if (!d) return [];
+  if (!d || d.archived) return [];
   if (!d.days.includes(weekdayOf(date))) return [];
   const taken = takenSlots(doctorId, date);
   const out = [];
   const isToday = date === todayStr();
-  for (let m = hmToMin(d.start); m + SLOT_MIN <= hmToMin(d.end); m += SLOT_MIN) {
+  const step = docSlotMinutes(d);
+  for (let m = hmToMin(d.start); m + step <= hmToMin(d.end); m += step) {
     const t = minToHM(m);
     if (taken.has(t)) continue;
     if (isToday && m <= nowMinutes() + 10) continue;
@@ -412,12 +460,13 @@ async function handleApi(req, res, url) {
 
   if (p === '/api/patient/doctors' && m === 'GET') {
     const today = todayStr();
-    const list = db.doctors.map(d => {
+    const list = activeDoctors().map(d => {
       const q = queueState(d.id, today);
       return {
-        id: d.id, name: d.name, title: d.title, specialty: d.specialty,
-        room: d.room, color: d.color, start: d.start, end: d.end,
-        days: d.days, workingToday: d.days.includes(weekdayOf(today)),
+        id: d.id, name: d.name, title: d.title || '', specialty: d.specialty || '',
+        room: d.room || '', color: d.color || '#0f766e', start: d.start, end: d.end,
+        days: d.days, slotMinutes: docSlotMinutes(d), fee: d.fee == null ? null : d.fee,
+        workingToday: d.days.includes(weekdayOf(today)),
         waiting: q.waiting.length, serving: q.serving ? q.serving.queueNo : null
       };
     });
@@ -428,14 +477,14 @@ async function handleApi(req, res, url) {
     const doctorId = url.searchParams.get('doctorId');
     const date = url.searchParams.get('date') || todayStr();
     const d = doctorById(doctorId);
-    if (!d) return sendJson(res, 404, { error: 'الدكتور مش موجود.' });
+    if (!d || d.archived) return sendJson(res, 404, { error: 'الدكتور ده مش متاح للحجز.' });
     return sendJson(res, 200, { date, slots: slotsFor(doctorId, date), working: d.days.includes(weekdayOf(date)) });
   }
 
   if (p === '/api/patient/calendar' && m === 'GET') {
     const doctorId = url.searchParams.get('doctorId');
     const d = doctorById(doctorId);
-    if (!d) return sendJson(res, 404, { error: 'الدكتور مش موجود.' });
+    if (!d || d.archived) return sendJson(res, 404, { error: 'الدكتور ده مش متاح للحجز.' });
     const out = [];
     for (let i = 0; i < 14; i++) {
       const date = addDays(todayStr(), i);
@@ -447,7 +496,7 @@ async function handleApi(req, res, url) {
   if (p === '/api/patient/book' && m === 'POST') {
     if (!sess || sess.role !== 'patient') return sendJson(res, 401, { error: 'لازم تدخل الأول.' });
     const d = doctorById(body.doctorId);
-    if (!d) return sendJson(res, 404, { error: 'الدكتور مش موجود.' });
+    if (!d || d.archived) return sendJson(res, 404, { error: 'الدكتور ده مش متاح للحجز.' });
     const date = String(body.date || '');
     const time = String(body.time || '');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) return sendJson(res, 400, { error: 'اختار يوم ووقت.' });
@@ -557,7 +606,8 @@ async function handleApi(req, res, url) {
 
     if (p === '/api/clinic/overview' && m === 'GET') {
       const date = url.searchParams.get('date') || todayStr();
-      const doctorId = url.searchParams.get('doctorId') || db.doctors[0].id;
+      const act = activeDoctors();
+      const doctorId = url.searchParams.get('doctorId') || (act[0] ? act[0].id : '');
       const q = queueState(doctorId, date);
       const all = db.appointments.filter(a => a.date === date && a.status !== 'cancelled');
       const due = db.appointments
@@ -568,7 +618,7 @@ async function handleApi(req, res, url) {
         .map(x => reminderRow(x.a));
       return sendJson(res, 200, {
         date, doctorId, now: nowHM(),
-        doctors: db.doctors.map(d => ({ id: d.id, name: d.name, specialty: d.specialty, color: d.color, room: d.room })),
+        doctors: act.map(d => ({ id: d.id, name: d.name, specialty: d.specialty, color: d.color, room: d.room })),
         serving: q.serving ? apptView(q.serving) : null,
         waiting: q.waiting.map(apptView),
         done: q.done.map(apptView),
@@ -653,6 +703,79 @@ async function handleApi(req, res, url) {
       });
     }
 
+    /* ---------- إدارة الأطباء ---------- */
+    if (p === '/api/clinic/doctors' && m === 'GET') {
+      const all = url.searchParams.get('all') === '1';
+      const list = db.doctors
+        .filter(d => all || !d.archived)
+        .map(d => {
+          const u = doctorUsage(d.id);
+          return {
+            id: d.id, name: d.name, title: d.title || '', specialty: d.specialty || '',
+            room: d.room || '', days: (d.days || []).slice(), start: d.start, end: d.end,
+            slotMinutes: docSlotMinutes(d), fee: d.fee == null ? null : d.fee,
+            color: d.color || '#0f766e', archived: !!d.archived, archivedAt: d.archivedAt || null,
+            appointments: u.appointments, upcoming: u.upcoming, visits: u.visits
+          };
+        })
+        .sort((a, b) => (a.archived === b.archived ? 0 : (a.archived ? 1 : -1)));
+      return sendJson(res, 200, { doctors: list, today: todayStr() });
+    }
+
+    if (p === '/api/clinic/doctors' && m === 'POST') {
+      const r = sanitizeDoctor(body);
+      if (r.error) return sendJson(res, 400, { error: r.error });
+      const doc = Object.assign({ id: newId('doc'), createdAt: new Date().toISOString() }, r.doc);
+      db.doctors.push(doc);
+      save();
+      return sendJson(res, 200, { ok: true, doctor: doc, message: 'تم إضافة ' + doc.name + ' — ظهر للمرضى في شاشة الحجز.' });
+    }
+
+    if (p.startsWith('/api/clinic/doctors/') && (m === 'PUT' || m === 'POST')) {
+      const id = decodeURIComponent(p.slice('/api/clinic/doctors/'.length));
+      const d = doctorById(id);
+      if (!d) return sendJson(res, 404, { error: 'الدكتور مش موجود.' });
+      if (body.restore === true) {
+        delete d.archived; delete d.archivedAt;
+        save();
+        return sendJson(res, 200, { ok: true, doctor: d, message: 'تم رجوع ' + d.name + ' للشغل — ظهر تاني في الحجز.' });
+      }
+      const r = sanitizeDoctor(body);
+      if (r.error) return sendJson(res, 400, { error: r.error });
+      Object.assign(d, r.doc, { updatedAt: new Date().toISOString() });
+      save();
+      return sendJson(res, 200, { ok: true, doctor: d, message: 'تم حفظ بيانات ' + d.name + '.' });
+    }
+
+    if (p.startsWith('/api/clinic/doctors/') && m === 'DELETE') {
+      const id = decodeURIComponent(p.slice('/api/clinic/doctors/'.length));
+      const d = doctorById(id);
+      if (!d) return sendJson(res, 404, { error: 'الدكتور مش موجود.' });
+      if (!d.archived && activeDoctors().length <= 1) {
+        return sendJson(res, 409, { error: 'لازم يفضل دكتور واحد على الأقل شغال في العيادة.' });
+      }
+      const u = doctorUsage(d.id);
+      const today = todayStr();
+      const upcoming = db.appointments.filter(a =>
+        a.doctorId === d.id && a.date >= today && (a.status === 'booked' || a.status === 'in'));
+      if (u.appointments === 0 && u.visits === 0) {
+        db.doctors = db.doctors.filter(x => x.id !== d.id);
+        save();
+        return sendJson(res, 200, { ok: true, mode: 'deleted', cancelled: 0,
+          message: 'اتحذف نهائي — مكنش عليه أي مواعيد أو زيارات.' });
+      }
+      d.archived = true;
+      d.archivedAt = new Date().toISOString();
+      upcoming.forEach(a => { a.status = 'cancelled'; a.cancelledAt = new Date().toISOString(); });
+      save();
+      return sendJson(res, 200, {
+        ok: true, mode: 'archived', cancelled: upcoming.length,
+        message: 'اتأرشف — ' + (upcoming.length
+          ? ('واتلغى ' + upcoming.length + ' ميعاد جاي عليه.')
+          : 'مكنش عليه مواعيد جاية.') + ' تاريخه وزياراته القديمة فضلت زي ما هي.'
+      });
+    }
+
     if (p === '/api/clinic/visit' && m === 'POST') {
       const appt = body.appointmentId ? apptById(body.appointmentId) : null;
       const patientId = appt ? appt.patientId : String(body.patientId || '');
@@ -667,7 +790,7 @@ async function handleApi(req, res, url) {
         id: newId('vis'),
         appointmentId: appt ? appt.id : null,
         patientId: pt.id,
-        doctorId: appt ? appt.doctorId : String(body.doctorId || db.doctors[0].id),
+        doctorId: appt ? appt.doctorId : String(body.doctorId || (activeDoctors()[0] || db.doctors[0] || { id: '' }).id),
         date: appt ? appt.date : (clean(body.date, 10) || todayStr()),
         time: appt ? appt.time : nowHM(),
         complaint: clean(body.complaint, 300),
@@ -939,11 +1062,12 @@ function viewHome(){
       '<div class="avatar" style="background:'+d.color+'">'+esc(d.name.replace('د. ','').slice(0,2))+'</div>'+
       '<div class="grow"><div style="font-weight:700">'+esc(d.name)+'</div>'+
       '<div class="tiny muted">'+esc(d.title)+'</div>'+
-      '<div class="tiny" style="color:var(--brand);margin-top:3px">'+arTime(d.start)+' — '+arTime(d.end)+' · '+esc(d.room)+'</div></div>'+
+      '<div class="tiny" style="color:var(--brand);margin-top:3px">'+arTime(d.start)+' — '+arTime(d.end)+' · '+esc(d.room)+(d.fee!=null?' · '+d.fee+' جنيه':'')+'</div></div>'+
       '<div style="text-align:center"><div style="font-weight:800;font-size:17px;color:var(--brand)">'+d.waiting+'</div><div class="tiny muted">مستني</div></div>'+
     '</div>').join('');
+  const specs=Array.from(new Set((S.doctors||[]).map(d=>d.specialty).filter(Boolean))).slice(0,4).join(' · ');
   return '<div class="top"><div class="brand"><div class="logo"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><path d="M12 5.5v13M5.5 12h13"/></svg></div><div class="grow"><h1>عيادة النيل التخصصية</h1>'+
-    '<div class="sub">باطنة · قلب · أطفال</div></div>'+
+    '<div class="sub">'+esc(specs||'عيادة متعددة التخصصات')+'</div></div>'+
     '<div style="text-align:left"><div class="sub">أهلاً</div><div style="font-weight:700;font-size:14px">'+esc((h.patient.name||'').split(' ')[0])+'</div></div></div></div>'+
     '<div class="hello">'+hero+'</div>'+
     '<div class="sec"><h3>أطباء العيادة <span class="tiny muted">اضغط للحجز</span></h3>'+docs+'</div>'+
@@ -994,7 +1118,7 @@ function viewDoctorsPick(){
   const cards=(S.doctors||[]).map(d=>'<div class="doc" onclick="startBook(\\''+d.id+'\\')">'+
     '<div class="avatar" style="background:'+d.color+'">'+esc(d.name.replace('د. ','').slice(0,2))+'</div>'+
     '<div class="grow"><div style="font-weight:700">'+esc(d.name)+'</div><div class="tiny muted">'+esc(d.title)+'</div>'+
-    '<div class="tiny" style="color:var(--brand);margin-top:3px">'+arTime(d.start)+' — '+arTime(d.end)+' · '+esc(d.room)+'</div></div>'+
+    '<div class="tiny" style="color:var(--brand);margin-top:3px">'+arTime(d.start)+' — '+arTime(d.end)+' · '+esc(d.room)+(d.fee!=null?' · '+d.fee+' جنيه':'')+'</div></div>'+
     '<div style="color:#cbd5e1;font-size:20px">›</div></div>').join('');
   return '<div class="top" style="padding-bottom:18px"><h1 style="font-size:17px">اختار الدكتور</h1><div class="sub">كل دكتور ليه أيام ومواعيد</div></div>'+
     '<div class="sec">'+cards+'</div>';
@@ -1172,7 +1296,8 @@ tbody tr:hover{background:#fbfdfc;cursor:pointer}
 <div id="app"></div>
 <div class="toast" id="toast"></div>
 <script>
-const C = { token: localStorage.getItem('cl_token')||'', tab:'queue', doctorId:null, date:null, overview:null, appts:[], patients:[], reminders:[], openPatient:null, poll:null, hours:6 };
+const C = { token: localStorage.getItem('cl_token')||'', tab:'queue', doctorId:null, date:null, overview:null, appts:[], patients:[], reminders:[], openPatient:null, poll:null, hours:6,
+  doctorsList:[], docForm:null, showArchived:false };
 const $ = (s,r)=>(r||document).querySelector(s);
 window.__cstate = C;
 const $$ = (s,r)=>Array.from((r||document).querySelectorAll(s));
@@ -1240,17 +1365,18 @@ const CI = {
   list: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1.1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.1" fill="currentColor" stroke="none"/></svg>',
   cal: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>',
   users: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="8" r="3.2"/><path d="M2.8 20c0-3.5 2.8-5.8 6.2-5.8s6.2 2.3 6.2 5.8"/><path d="M16.5 5.4a3 3 0 0 1 0 5.4"/><path d="M18 14.6c2 .7 3.2 2.4 3.2 5.4"/></svg>',
-  chat: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.6-.8L3 21l1.6-4.4A8.3 8.3 0 0 1 3.6 11a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 8.4 8.9z"/></svg>'
+  chat: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.6-.8L3 21l1.6-4.4A8.3 8.3 0 0 1 3.6 11a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 8.4 8.9z"/></svg>',
+  doc: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 3.5v6.2a4.4 4.4 0 0 0 8.8 0V3.5"/><path d="M5.5 3.5h2.2M12.1 3.5h2.2"/><path d="M9.9 14.1v1.7a4.7 4.7 0 0 0 9.4 0v-2.3"/><circle cx="19.3" cy="11.1" r="2.2"/></svg>'
 };
 function nav(){
   const t=C.tab;
   const item=(id,label,icon)=>'<button class="'+(t===id?'on':'')+'" onclick="switchTab(\\''+id+'\\')"><span>'+icon+'</span>'+label+'</button>';
   return '<aside><div class="brand"><div class="logo">' + CI.cross + '</div><div><b>عيادة النيل</b><span>شاشة الاستقبال والطبيب</span></div></div>'+
-    item('queue','الطابور',CI.list)+item('appts','المواعيد',CI.cal)+item('patients','المرضى',CI.users)+item('reminders','تذكيرات واتساب',CI.chat)+
+    item('queue','الطابور',CI.list)+item('appts','المواعيد',CI.cal)+item('patients','المرضى',CI.users)+item('doctors','الأطباء',CI.doc)+item('reminders','تذكيرات واتساب',CI.chat)+
     '<div class="spacer"></div>'+
     '<button onclick="logout()"><span>↩</span>خروج</button></aside>';
 }
-function switchTab(t){ C.tab=t; render(); if(t==='appts') loadAppts().then(render); if(t==='patients') loadPatients().then(render); if(t==='reminders') loadReminders().then(render); }
+function switchTab(t){ C.tab=t; render(); if(t==='appts') loadAppts().then(render); if(t==='patients') loadPatients().then(render); if(t==='reminders') loadReminders().then(render); if(t==='doctors') loadDoctorsAdmin().then(render); }
 async function logout(){ try{ await api('/api/clinic/logout',{method:'POST'}); }catch(e){} C.token=''; localStorage.removeItem('cl_token'); stopPoll(); render(); }
 
 function head(title,sub,extra){
@@ -1463,6 +1589,136 @@ async function setStatus(id,st){
   catch(e){ toast(e.message); }
 }
 
+/* ---------- الأطباء ---------- */
+async function loadDoctorsAdmin(){
+  const r=await api('/api/clinic/doctors'+(C.showArchived?'?all=1':''));
+  C.doctorsList=r.doctors;
+}
+function daysShort(days){
+  const d=(days||[]).slice().sort((a,b)=>a-b);
+  if(!d.length) return 'مفيش أيام';
+  if(d.length===7) return 'كل يوم';
+  const off=[0,1,2,3,4,5,6].filter(x=>d.indexOf(x)<0);
+  if(off.length===1) return 'ما عدا '+DAYS[off[0]];
+  if(off.length===2) return 'ما عدا '+DAYS[off[0]]+' و'+DAYS[off[1]];
+  return d.map(x=>DAYS[x]).join(' · ');
+}
+function docRow(d){
+  const av='<div class="avatar" style="width:34px;height:34px;border-radius:10px;background:'+(d.color||'#0f766e')+';font-size:12px">'+esc((d.name||'').replace('د. ','').slice(0,2))+'</div>';
+  const acts=d.archived
+    ? '<button class="btn sm ghost" onclick="event.stopPropagation();restoreDoc(\\''+d.id+'\\')">استرجاع</button>'
+    : '<button class="btn sm soft" onclick="event.stopPropagation();openDocForm(\\''+d.id+'\\')">تعديل</button>'+
+      '<button class="btn sm gray" style="margin-right:4px" onclick="event.stopPropagation();deleteDoc(\\''+d.id+'\\')">حذف</button>';
+  return '<tr'+(d.archived?' style="opacity:.6"':'')+'>'+
+    '<td><div class="row" style="gap:9px">'+av+'<div><b>'+esc(d.name)+'</b>'+(d.archived?' <span class="pill gray">مؤرشف</span>':'')+
+      '<div class="tiny muted">'+esc(d.title||'')+'</div></div></div></td>'+
+    '<td class="small">'+esc(d.specialty||'—')+'<div class="tiny muted">'+esc(d.room||'')+'</div></td>'+
+    '<td class="small">'+esc(daysShort(d.days))+'<div class="tiny muted">'+arTime(d.start)+' — '+arTime(d.end)+'</div></td>'+
+    '<td class="small">'+d.slotMinutes+' د<div class="tiny muted">'+(d.fee==null?'—':d.fee+' جنيه')+'</div></td>'+
+    '<td class="small">'+d.upcoming+' جاي<div class="tiny muted">'+d.visits+' زيارة</div></td>'+
+    '<td class="no-print" style="white-space:nowrap">'+acts+'</td></tr>';
+}
+function viewDoctors(){
+  const list=C.doctorsList||[];
+  const active=list.filter(d=>!d.archived).length;
+  return head('الأطباء',active+' دكتور شغال · أي تعديل هنا بيظهر للمريض في شاشة الحجز فوراً',
+    '<button class="btn sm ghost" onclick="C.showArchived=!C.showArchived;loadDoctorsAdmin().then(render)">'+(C.showArchived?'إخفاء المؤرشفين':'عرض المؤرشفين')+'</button>'+
+    '<button class="btn" onclick="openDocForm()">+ إضافة دكتور</button>')+
+    (C.docForm?docForm():'')+
+    '<table><thead><tr><th>الدكتور</th><th>التخصص</th><th>أيام العمل</th><th>مدة وسعر الكشف</th><th>الحِمل</th><th class="no-print"></th></tr></thead><tbody>'+
+    (list.length?list.map(docRow).join(''):'<tr><td colspan="6" class="muted" style="text-align:center">مفيش أطباء — اضغط «إضافة دكتور».</td></tr>')+
+    '</tbody></table>'+
+    '<div class="card" style="margin-top:14px;background:#f8faf9;box-shadow:none"><div class="small muted">'+
+      '<b>الحذف إزاي بيتصرف:</b> لو الدكتور عليه مواعيد أو زيارات بيتأرشف (يختفي من الحجز والطابور، والمواعيد الجاية عليه بتتلغي) وتاريخه وزياراته القديمة بتفضل زي ما هي. لو مفيش عليه أي حاجة بيتحذف نهائي. تقدر ترجّع المؤرشف من «عرض المؤرشفين».</div></div>';
+}
+function docForm(){
+  const f=C.docForm;
+  const dayChips=[0,1,2,3,4,5,6].map(i=>'<div class="chip '+(f.days.indexOf(i)>-1?'on':'')+'" data-day="'+i+'" onclick="toggleDocDay('+i+')">'+DAYS[i]+'</div>').join('');
+  const COLORS=['#0f766e','#1d4ed8','#b45309','#7c3aed','#be123c','#0369a1','#15803d','#a16207'];
+  const sw=COLORS.map(c=>'<button type="button" onclick="C.docForm.color=\\''+c+'\\';render()" style="width:28px;height:28px;border-radius:9px;background:'+c+';border:3px solid '+(f.color===c?'#0f172a':'transparent')+'"></button>').join('');
+  return '<div class="card fade" style="margin-bottom:14px;border:1.5px solid var(--brand-soft)">'+
+    '<div class="row between" style="margin-bottom:12px"><b class="small">'+(f.id?'تعديل بيانات '+esc(f.name):'إضافة دكتور جديد')+'</b>'+
+    '<button class="btn sm gray" onclick="C.docForm=null;render()">إلغاء</button></div>'+
+    '<div class="grid g2" style="gap:0 14px">'+
+      '<div class="field"><label>اسم الدكتور *</label><input value="'+esc(f.name)+'" oninput="C.docForm.name=this.value" placeholder="مثال: د. محمد عبد الله"></div>'+
+      '<div class="field"><label>المسمى / الدرجة</label><input value="'+esc(f.title)+'" oninput="C.docForm.title=this.value" placeholder="مثال: استشاري باطنة وسكر"></div>'+
+      '<div class="field"><label>التخصص</label><input value="'+esc(f.specialty)+'" oninput="C.docForm.specialty=this.value" placeholder="مثال: باطنة"></div>'+
+      '<div class="field"><label>الغرفة</label><input value="'+esc(f.room)+'" oninput="C.docForm.room=this.value" placeholder="مثال: غرفة 1"></div>'+
+      '<div class="field"><label>بداية العمل</label><input type="time" value="'+esc(f.start)+'" onchange="C.docForm.start=this.value"></div>'+
+      '<div class="field"><label>نهاية العمل</label><input type="time" value="'+esc(f.end)+'" onchange="C.docForm.end=this.value"></div>'+
+      '<div class="field"><label>مدة الكشف (دقيقة)</label><input type="number" min="5" max="120" step="5" value="'+esc(f.slotMinutes)+'" oninput="C.docForm.slotMinutes=this.value"></div>'+
+      '<div class="field"><label>سعر الكشف (جنيه)</label><input type="number" min="0" step="10" value="'+(f.fee==null?'':esc(f.fee))+'" oninput="C.docForm.fee=this.value" placeholder="سيبه فاضي لو مش عايز تحدده"></div>'+
+    '</div>'+
+    '<div class="field"><label>أيام العمل *</label><div class="chips">'+dayChips+'</div></div>'+
+    '<div class="field"><label>اللون في الشاشة</label><div class="row" style="gap:6px">'+sw+'</div></div>'+
+    '<div class="err" id="docerr"></div>'+
+    '<button class="btn block" onclick="saveDoc()">'+(f.id?'حفظ التعديلات':'إضافة الدكتور')+'</button>'+
+  '</div>';
+}
+function toggleDocDay(i){
+  const a=C.docForm.days.slice();
+  const k=a.indexOf(i);
+  if(k>-1) a.splice(k,1); else a.push(i);
+  C.docForm.days=a;
+  const el=document.querySelector('[data-day="'+i+'"]');
+  if(el) el.classList.toggle('on');
+}
+function openDocForm(id){
+  const d=id?(C.doctorsList||[]).find(x=>x.id===id):null;
+  C.docForm=d
+    ? { id:d.id, name:d.name, title:d.title||'', specialty:d.specialty||'', room:d.room||'',
+        days:(d.days||[]).slice(), start:d.start, end:d.end, slotMinutes:d.slotMinutes,
+        fee:(d.fee==null?'':d.fee), color:d.color||'#0f766e' }
+    : { id:null, name:'', title:'', specialty:'', room:'', days:[0,1,2,3,4],
+        start:'10:00', end:'22:00', slotMinutes:20, fee:'', color:'#0f766e' };
+  render();
+  const el=document.querySelector('#app .card input');
+  if(el && !id) el.focus();
+}
+async function saveDoc(){
+  const f=C.docForm; if(!f) return;
+  const err=$('#docerr'); if(err) err.style.display='none';
+  try{
+    const payload={ name:f.name, title:f.title, specialty:f.specialty, room:f.room,
+      days:f.days, start:f.start, end:f.end, slotMinutes:f.slotMinutes,
+      fee:(f.fee===''||f.fee==null)?null:f.fee, color:f.color };
+    const r=f.id
+      ? await api('/api/clinic/doctors/'+encodeURIComponent(f.id),{method:'PUT',body:JSON.stringify(payload)})
+      : await api('/api/clinic/doctors',{method:'POST',body:JSON.stringify(payload)});
+    C.docForm=null;
+    toast(r.message||'تم الحفظ');
+    await loadDoctorsAdmin();
+    await loadOverview();
+    render();
+  }catch(e){
+    if(err){ err.textContent=e.message; err.style.display='block'; } else toast(e.message);
+  }
+}
+async function deleteDoc(id){
+  const d=(C.doctorsList||[]).find(x=>x.id===id); if(!d) return;
+  const msg = (d.appointments||d.visits)
+    ? 'الدكتور '+d.name+' عنده '+d.appointments+' ميعاد ('+d.upcoming+' منهم جاي) و '+d.visits+' زيارة مسجلة. هيتأرشف: يختفي من الحجز والطابور، والمواعيد الجاية عليه هتتلغي، لكن تاريخه وزياراته هتفضل موجودة. نكمل؟'
+    : 'تحذف '+d.name+' نهائي؟ مفيش عليه أي مواعيد أو زيارات.';
+  if(!confirm(msg)) return;
+  try{
+    const r=await api('/api/clinic/doctors/'+encodeURIComponent(id),{method:'DELETE'});
+    toast(r.message||'تم');
+    if(C.doctorId===id) C.doctorId=null;
+    await loadDoctorsAdmin();
+    await loadOverview();
+    render();
+  }catch(e){ toast(e.message); }
+}
+async function restoreDoc(id){
+  try{
+    const r=await api('/api/clinic/doctors/'+encodeURIComponent(id),{method:'PUT',body:JSON.stringify({restore:true})});
+    toast(r.message||'تم');
+    await loadDoctorsAdmin();
+    await loadOverview();
+    render();
+  }catch(e){ toast(e.message); }
+}
+
 /* ---------- الراوتر والتحديث اللحظي ---------- */
 function render(){
   const app=$('#app');
@@ -1473,12 +1729,13 @@ function render(){
   else if(C.tab==='appts') body=viewAppts();
   else if(C.tab==='patients') body=viewPatients();
   else if(C.tab==='reminders') body=viewReminders();
+  else if(C.tab==='doctors') body=viewDoctors();
   app.innerHTML='<div class="wrap">'+nav()+'<main>'+body+'</main></div>'+drawer();
 }
 function startPoll(){
   stopPoll();
   C.poll=setInterval(async()=>{
-    if(!C.token || C.openPatient) return;
+    if(!C.token || C.openPatient || C.docForm) return;
     try{
       const before=JSON.stringify(C.overview&&C.overview.stats);
       const beforeServing=C.overview&&C.overview.serving?C.overview.serving.id:'';
