@@ -23,7 +23,11 @@ const CLINIC_NAME = 'عيادة النيل التخصصية';
 // على السحابة (Render وغيرها) القرص مؤقت: تقدر تحدد مسار البيانات من DATA_DIR
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const SLOT_MIN = 20;
+// مرفقات الروشتة: صور أو PDF لحد 4 ميجا
+const MAX_ATTACH = 4 * 1024 * 1024;
+const ATTACH_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/pdf': 'pdf' };
 
 /* ===================== أدوات الوقت (بتوقيت القاهرة) ===================== */
 function pad2(n) { return String(n).padStart(2, '0'); }
@@ -194,6 +198,7 @@ function seed() {
 
 function loadDb() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   if (fs.existsSync(DB_FILE)) {
     try {
       db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
@@ -228,21 +233,48 @@ function sendHtml(res, html, code) {
   });
   res.end(body);
 }
-function readBody(req) {
+function readBody(req, maxBytes) {
+  const cap = maxBytes || 1e6;
   return new Promise((resolve) => {
     let raw = '';
     let size = 0;
+    let done = false;
+    let tooBig = false;
+    const finish = v => { if (!done) { done = true; resolve(v); } };
     req.on('data', c => {
+      if (done) return;
       size += c.length;
-      if (size > 1e6) { req.destroy(); resolve({}); return; }
+      // بنسيب الطلب يخلص (بنقرا وبنرمي) عشان نقدر نرد برسالة واضحة بدل ما نقطع الاتصال
+      if (size > cap) { tooBig = true; raw = ''; return; }
       raw += c;
     });
     req.on('end', () => {
-      if (!raw) return resolve({});
-      try { resolve(JSON.parse(raw)); } catch (e) { resolve({}); }
+      if (done) return;
+      if (tooBig) return finish({ __tooBig: true });
+      if (!raw) return finish({});
+      try { finish(JSON.parse(raw)); } catch (e) { finish({}); }
     });
-    req.on('error', () => resolve({}));
+    req.on('error', () => finish({}));
   });
+}
+/** يتعرف على نوع الملف من أول بايتاته — مش بنثق في النوع اللي جاي من المتصفح */
+function sniffMime(buf) {
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return 'application/pdf';
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return 'image/png';
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return '';
+}
+function findAttachment(id) {
+  for (let i = 0; i < db.visits.length; i++) {
+    const v = db.visits[i];
+    const list = Array.isArray(v.attachments) ? v.attachments : [];
+    for (let j = 0; j < list.length; j++) {
+      if (list[j].id === id) return { visit: v, att: list[j] };
+    }
+  }
+  return null;
 }
 function parseCookies(req) {
   const h = req.headers.cookie || '';
@@ -386,7 +418,8 @@ function visitView(v) {
   return {
     id: v.id, date: v.date, time: v.time, doctorName: d.name,
     complaint: v.complaint || '', diagnosis: v.diagnosis || '', notes: v.notes || '',
-    prescription: v.prescription || [], followUp: v.followUp || ''
+    prescription: v.prescription || [], followUp: v.followUp || '',
+    attachments: (Array.isArray(v.attachments) ? v.attachments : []).map(a => ({ id: a.id, name: a.name, mime: a.mime, size: a.size, at: a.at }))
   };
 }
 
@@ -424,7 +457,8 @@ function reminderRow(a) {
 async function handleApi(req, res, url) {
   const p = url.pathname;
   const m = req.method;
-  const body = (m === 'POST' || m === 'PUT' || m === 'DELETE') ? await readBody(req) : {};
+  const bigBody = (p === '/api/clinic/visit-attachment');
+  const body = (m === 'POST' || m === 'PUT' || m === 'DELETE') ? await readBody(req, bigBody ? 8e6 : 1e6) : {};
   const sess = sessionOf(req, body);
 
   /* ---------- المريض ---------- */
@@ -584,6 +618,60 @@ async function handleApi(req, res, url) {
     a.status = 'cancelled';
     save();
     return sendJson(res, 200, { ok: true });
+  }
+
+  /* ---------- شاشة الانتظار ---------- */
+  if (p === '/api/display/state' && m === 'GET') {
+    if (!sess || sess.role !== 'clinic') return sendJson(res, 401, { error: 'لازم تدخل بكود العيادة.' });
+    const today = todayStr();
+    const wd = weekdayOf(today);
+    const firstName = id => {
+      const pt = patientById(id) || {};
+      return String(pt.name || '').trim().split(/\s+/)[0] || '—';
+    };
+    const rows = activeDoctors()
+      .filter(d => (d.days || []).includes(wd))
+      .map(d => {
+        const q = queueState(d.id, today);
+        return {
+          id: d.id, name: d.name, room: d.room || '', color: d.color || '#0f766e',
+          serving: q.serving ? { no: q.serving.queueNo, name: firstName(q.serving.patientId) } : null,
+          next: q.waiting.length ? { no: q.waiting[0].queueNo, name: firstName(q.waiting[0].patientId) } : null,
+          waiting: q.waiting.length,
+          done: q.done.length
+        };
+      })
+      .filter(x => x.serving || x.waiting || x.done);
+    return sendJson(res, 200, { clinic: CLINIC_NAME, today, day: dayLabel(today), now: nowHM(), doctors: rows });
+  }
+
+  /* ---------- ملفات الروشتات (بجلسة بس) ---------- */
+  if (p.startsWith('/api/file/') && m === 'GET') {
+    if (!sess) return sendJson(res, 401, { error: 'لازم تدخل الأول.' });
+    const id = decodeURIComponent(p.slice('/api/file/'.length));
+    const found = findAttachment(id);
+    if (!found) return sendJson(res, 404, { error: 'الملف مش موجود.' });
+    if (sess.role === 'patient') {
+      if (found.visit.patientId !== sess.patientId) return sendJson(res, 403, { error: 'الملف ده مش بتاعك.' });
+    } else if (sess.role !== 'clinic') {
+      return sendJson(res, 403, { error: 'مش مسموح.' });
+    }
+    const att = found.att;
+    const file = path.join(UPLOAD_DIR, att.stored || (att.id + '.' + (ATTACH_TYPES[att.mime] || 'bin')));
+    let st;
+    try { st = fs.statSync(file); } catch (e) { return sendJson(res, 404, { error: 'الملف مش موجود على السيرفر.' }); }
+    const name = String(att.name || ('prescription.' + (ATTACH_TYPES[att.mime] || 'bin')));
+    const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
+    const dl = url.searchParams.get('download') === '1';
+    res.writeHead(200, {
+      'Content-Type': att.mime || 'application/octet-stream',
+      'Content-Length': st.size,
+      'Content-Disposition': (dl ? 'attachment' : 'inline') + '; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(name),
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    fs.createReadStream(file).pipe(res);
+    return;
   }
 
   /* ---------- العيادة ---------- */
@@ -805,6 +893,45 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true, visit: visitView(visit) });
     }
 
+    if (p === '/api/clinic/visit-attachment' && m === 'POST') {
+      if (body.__tooBig) return sendJson(res, 413, { error: 'الملف أكبر من 4 ميجا. صوّر الروشتة بجودة أقل أو ارفعها PDF أصغر.' });
+      const visit = db.visits.find(v => v.id === String(body.visitId || ''));
+      if (!visit) return sendJson(res, 404, { error: 'الزيارة مش موجودة.' });
+      const mime = String(body.mime || '').toLowerCase();
+      if (!ATTACH_TYPES[mime]) return sendJson(res, 400, { error: 'الملف لازم يكون صورة (JPG أو PNG) أو PDF.' });
+      let b64 = String(body.data || '');
+      if (b64.indexOf('base64,') > -1) b64 = b64.slice(b64.indexOf('base64,') + 7);
+      b64 = b64.replace(/\s+/g, '');
+      if (!b64) return sendJson(res, 400, { error: 'مفيش ملف في الطلب.' });
+      if (Math.floor(b64.length * 3 / 4) > MAX_ATTACH + 8) {
+        return sendJson(res, 413, { error: 'الملف أكبر من 4 ميجا. صوّر الروشتة بجودة أقل أو ارفعها PDF أصغر.' });
+      }
+      let buf = null;
+      try { buf = Buffer.from(b64, 'base64'); } catch (e) { buf = null; }
+      if (!buf || !buf.length) return sendJson(res, 400, { error: 'الملف مش سليم.' });
+      if (buf.length > MAX_ATTACH) {
+        return sendJson(res, 413, { error: 'الملف أكبر من 4 ميجا. صوّر الروشتة بجودة أقل أو ارفعها PDF أصغر.' });
+      }
+      const real = sniffMime(buf);
+      if (real !== mime) return sendJson(res, 400, { error: 'نوع الملف مش مطابق لمحتواه. ارفع صورة JPG/PNG أو PDF.' });
+      try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); } catch (e) {}
+      const id = newId('att');
+      const stored = id + '.' + ATTACH_TYPES[mime];
+      fs.writeFileSync(path.join(UPLOAD_DIR, stored), buf);
+      const meta = {
+        id, stored,
+        name: clean(body.name, 120) || ('روشتة.' + ATTACH_TYPES[mime]),
+        mime, size: buf.length, at: new Date().toISOString()
+      };
+      if (!Array.isArray(visit.attachments)) visit.attachments = [];
+      visit.attachments.push(meta);
+      save();
+      return sendJson(res, 200, {
+        ok: true, message: 'تم رفع الروشتة.',
+        attachment: { id: meta.id, name: meta.name, mime: meta.mime, size: meta.size, at: meta.at }
+      });
+    }
+
     if (p === '/api/clinic/reminders' && m === 'GET') {
       const hours = Number(url.searchParams.get('hours') || db.settings.reminderHours) || 3;
       const rows = db.appointments
@@ -964,6 +1091,24 @@ function relDay(d){
   if(d===today) return 'النهاردة'; if(d===tmr) return 'بكرة'; return dayName(d)+' '+fmtDate(d);
 }
 function arTime(t){ const [h,m]=t.split(':').map(Number); const ap=h<12?'ص':'م'; const hh=h%12||12; return hh+':'+String(m).padStart(2,'0')+' '+ap; }
+function fmtSize(n){ n=Number(n)||0; if(n<1024) return n+' بايت'; if(n<1024*1024) return Math.round(n/1024)+' ك.ب'; return (n/1024/1024).toFixed(1)+' م.ب'; }
+function rxAtt(id){
+  for(const v of (S.visits||[])) for(const a of (v.attachments||[])) if(a.id===id) return a;
+  return null;
+}
+async function openRxFile(id){
+  const a=rxAtt(id);
+  try{
+    const r=await fetch('/api/file/'+encodeURIComponent(id),{headers:{'x-token':S.token}});
+    if(!r.ok){ let j={}; try{ j=await r.json(); }catch(e){} throw new Error(j.error||'مش قادر أفتح الملف'); }
+    const b=await r.blob();
+    const u=URL.createObjectURL(b);
+    const el=document.createElement('a');
+    el.href=u; el.target='_blank';
+    document.body.appendChild(el); el.click(); el.remove();
+    setTimeout(()=>URL.revokeObjectURL(u),60000);
+  }catch(e){ toast(e.message||'حصلت مشكلة'); }
+}
 const ICON={home:'<svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.8V21h14V9.8"/><path d="M9.5 21v-6h5v6"/></svg>',
   cal:'<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>',
   file:'<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>'};
@@ -1167,6 +1312,7 @@ function viewVisits(){
     (v.notes?'<div class="small" style="margin-top:6px;color:#475569">'+esc(v.notes)+'</div>':'')+
     (v.prescription&&v.prescription.length?'<div class="rx"><div class="tiny" style="font-weight:700;color:var(--brand);margin-bottom:4px">الروشتة</div>'+
       v.prescription.map(r=>'<div><span class="rxdot"></span> <b>'+esc(r.name)+'</b> — '+esc(r.dose)+(r.duration?' · '+esc(r.duration):'')+'</div>').join('')+'</div>':'')+
+    (v.attachments&&v.attachments.length?'<div style="margin-top:8px">'+v.attachments.map(a=>'<button class="btn sm soft" style="margin-top:6px" onclick="openRxFile(\\''+a.id+'\\')">📄 '+esc(a.name)+' · '+fmtSize(a.size)+'</button>').join('')+'</div>':'')+
     (v.followUp?'<div class="tiny" style="margin-top:8px;color:var(--warn)">متابعة بعد: '+relDay(v.followUp)+'</div>':'')+
   '</div>').join('');
   return '<div class="top" style="padding-bottom:18px"><h1 style="font-size:17px">زياراتي وروشتاتي</h1><div class="sub">'+list.length+' زيارة مسجلة</div></div>'+
@@ -1297,7 +1443,7 @@ tbody tr:hover{background:#fbfdfc;cursor:pointer}
 <div class="toast" id="toast"></div>
 <script>
 const C = { token: localStorage.getItem('cl_token')||'', tab:'queue', doctorId:null, date:null, overview:null, appts:[], patients:[], reminders:[], openPatient:null, poll:null, hours:6,
-  doctorsList:[], docForm:null, showArchived:false };
+  doctorsList:[], docForm:null, showArchived:false, attachVisit:null };
 const $ = (s,r)=>(r||document).querySelector(s);
 window.__cstate = C;
 const $$ = (s,r)=>Array.from((r||document).querySelectorAll(s));
@@ -1307,6 +1453,73 @@ function toast(m){ const t=$('#toast'); t.textContent=m; t.classList.add('on'); 
 function fmtDate(d){ const p=d.split('-'); return p[2]+'/'+p[1]; }
 function dayName(d){ return DAYS[new Date(d+'T12:00:00Z').getUTCDay()]; }
 function arTime(t){ const [h,m]=t.split(':').map(Number); const ap=h<12?'ص':'م'; return (h%12||12)+':'+String(m).padStart(2,'0')+' '+ap; }
+
+/* ---------- مرفقات الروشتة ---------- */
+const ATTACH_MAX = 4*1024*1024;
+const ATTACH_OK = ['image/jpeg','image/png','image/webp','application/pdf'];
+function fmtSize(n){ n=Number(n)||0; if(n<1024) return n+' بايت'; if(n<1024*1024) return Math.round(n/1024)+' ك.ب'; return (n/1024/1024).toFixed(1)+' م.ب'; }
+function checkAttach(f){
+  if(ATTACH_OK.indexOf(f.type)<0){ toast('الملف لازم يكون صورة JPG أو PNG أو PDF.'); return false; }
+  if(f.size>ATTACH_MAX){ toast('الملف أكبر من 4 ميجا — صوّر الروشتة بجودة أقل أو ارفعها PDF أصغر.'); return false; }
+  return true;
+}
+function fileToBase64(f){
+  return new Promise((res,rej)=>{
+    const r=new FileReader();
+    r.onload=()=>{ const s=String(r.result||''); res(s.indexOf('base64,')>-1?s.slice(s.indexOf('base64,')+7):s); };
+    r.onerror=()=>rej(new Error('مش قادر أقرا الملف'));
+    r.readAsDataURL(f);
+  });
+}
+async function openFileBlob(url, name, download){
+  try{
+    const r=await fetch(url,{headers:{'x-token':C.token}});
+    if(!r.ok){ let j={}; try{ j=await r.json(); }catch(e){} throw new Error(j.error||'مش قادر أفتح الملف'); }
+    const b=await r.blob();
+    const u=URL.createObjectURL(b);
+    const a=document.createElement('a');
+    a.href=u;
+    if(download) a.download=name||'prescription'; else a.target='_blank';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(u),60000);
+  }catch(e){ toast(e.message||'حصلت مشكلة'); }
+}
+function attInfo(id){
+  const d=C.openPatient; if(!d) return null;
+  for(const v of (d.visits||[])) for(const a of (v.attachments||[])) if(a.id===id) return a;
+  return null;
+}
+function openAttach(id){ const a=attInfo(id); openFileBlob('/api/file/'+encodeURIComponent(id), a?a.name:'روشتة', false); }
+async function pickRxFile(inp){
+  const f=inp.files&&inp.files[0]; if(!f) return;
+  inp.value='';
+  if(!checkAttach(f)) return;
+  try{
+    const data=await fileToBase64(f);
+    C.visitDraft.file={ name:f.name, mime:f.type, size:f.size, data:data };
+    render();
+  }catch(e){ toast(e.message); }
+}
+function attachToVisit(visitId){
+  C.attachVisit=visitId;
+  const el=document.getElementById('attfile');
+  if(el) el.click();
+}
+async function pickAttachFile(inp){
+  const f=inp.files&&inp.files[0]; if(!f) return;
+  inp.value='';
+  if(!checkAttach(f)) return;
+  const visitId=C.attachVisit; if(!visitId) return;
+  try{
+    toast('بيرفع الملف...');
+    const data=await fileToBase64(f);
+    await api('/api/clinic/visit-attachment',{method:'POST',body:JSON.stringify({visitId:visitId,name:f.name,mime:f.type,data:data})});
+    toast('تم رفع الروشتة');
+    C.attachVisit=null;
+    if(C.openPatient) C.openPatient=await api('/api/clinic/patient/'+C.openPatient.patient.id);
+    render();
+  }catch(e){ toast(e.message); }
+}
 function todayCairo(){ return new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Cairo'}).format(new Date()); }
 function ago(mins){ if(mins<0) return 'فات'; if(mins<60) return 'بعد '+mins+' دقيقة'; const h=Math.floor(mins/60); return 'بعد '+h+' ساعة'+(mins%60?' و'+(mins%60)+' د':'') ; }
 
@@ -1510,6 +1723,9 @@ function drawer(){
       (v.notes?'<div class="tiny" style="margin-top:4px;color:#475569">'+esc(v.notes)+'</div>':'')+
       (v.prescription.length?'<div class="rx" style="margin-top:8px">'+v.prescription.map(r=>'<div class="tiny"><span class="rxdot"></span> <b>'+esc(r.name)+'</b> — '+esc(r.dose)+(r.duration?' · '+esc(r.duration):'')+'</div>').join('')+'</div>':'')+
       (v.followUp?'<div class="tiny" style="margin-top:6px;color:var(--warn)">متابعة: '+fmtDate(v.followUp)+'</div>':'')+
+      ((v.attachments&&v.attachments.length)
+        ? '<div class="row" style="gap:6px;margin-top:9px;flex-wrap:wrap">'+v.attachments.map(a=>'<button class="btn sm soft" onclick="openAttach(\\''+a.id+'\\')">📄 '+esc(a.name)+' · '+fmtSize(a.size)+'</button>').join('')+'</div>'
+        : '<button class="btn sm ghost" style="margin-top:9px" onclick="attachToVisit(\\''+v.id+'\\')">📎 إرفاق روشتة</button>')+
     '</div></div>').join('') || '<div class="card muted small">مفيش زيارات مسجلة.</div>';
   const upcoming=d.appointments.filter(a=>a.status==='booked'||a.status==='in');
   return '<div class="drawer on" onclick="if(event.target===this)closePatient()"><div class="panel">'+
@@ -1524,6 +1740,7 @@ function drawer(){
     (upcoming.length?'<div class="card" style="margin-bottom:14px"><div class="tiny muted">مواعيد جاية</div>'+
       upcoming.map(a=>'<div class="small" style="margin-top:4px">'+dayName(a.date)+' '+fmtDate(a.date)+' — '+arTime(a.time)+' <span class="pill '+(a.status==='in'?'ok':'wait')+'">'+(a.status==='in'?'بيتكشف':'مستني')+'</span></div>').join('')+'</div>':'')+
     (C.visitDraft?visitForm():'')+
+    '<input type="file" id="attfile" accept="image/jpeg,image/png,image/webp,application/pdf" onchange="pickAttachFile(this)" style="display:none">'+
     '<h3 style="font-size:14px;margin:4px 0 10px">تاريخ الزيارات ('+d.visits.length+')</h3>'+
     '<div class="timeline">'+visits+'</div>'+
   '</div></div>';
@@ -1556,6 +1773,15 @@ function visitForm(){
     '<div class="field"><label>ملاحظات</label><textarea rows="2" oninput="setDraft(\\'notes\\',this.value)" placeholder="تعليمات للمريض">'+esc(v.notes)+'</textarea></div>'+
     '<div class="field"><label>الروشتة</label>'+v.rx.map((r,i)=>rxRow(i,r)).join('')+
       '<button class="btn sm soft" onclick="addRx()">+ دواء تاني</button></div>'+
+    '<div class="field"><label>روشتة مرفقة (صورة أو PDF)</label>'+
+      '<input type="file" id="rxfile" accept="image/jpeg,image/png,image/webp,application/pdf" onchange="pickRxFile(this)" style="display:none">'+
+      (v.file
+        ? '<div class="row between" style="background:#f0fdfa;border:1px dashed #99f6e4;border-radius:12px;padding:9px 11px">'+
+            '<div class="grow"><div class="small"><b>'+esc(v.file.name)+'</b></div><div class="tiny muted">'+fmtSize(v.file.size)+' · هيترفع مع الحفظ</div></div>'+
+            '<button class="btn sm gray" onclick="C.visitDraft.file=null;render()">شيل</button></div>'
+        : '<button class="btn sm soft" onclick="document.getElementById(\\'rxfile\\').click()">📎 إرفاق صورة أو PDF</button>'+
+          '<div class="tiny muted" style="margin-top:6px">JPG أو PNG أو PDF — لحد 4 ميجا.</div>')+
+    '</div>'+
     '<div class="field"><label>ميعاد المتابعة (اختياري)</label><input type="date" value="'+esc(v.followUp)+'" onchange="setDraft(\\'followUp\\',this.value)"></div>'+
     '<button class="btn block" onclick="saveVisit()">حفظ الزيارة وإرسالها للمريض</button>'+
   '</div>';
@@ -1569,7 +1795,16 @@ async function saveVisit(){
       complaint:v.complaint, diagnosis:v.diagnosis, notes:v.notes,
       prescription:v.rx.filter(x=>x.name&&x.name.trim()), followUp:v.followUp
     })});
-    toast('تم حفظ الزيارة — ظهرت في تطبيق المريض');
+    let msg='تم حفظ الزيارة — ظهرت في تطبيق المريض';
+    if(v.file && r.visit && r.visit.id){
+      try{
+        await api('/api/clinic/visit-attachment',{method:'POST',body:JSON.stringify({
+          visitId:r.visit.id, name:v.file.name, mime:v.file.mime, data:v.file.data
+        })});
+        msg='تم حفظ الزيارة ورفع الروشتة';
+      }catch(e){ msg='الزيارة اتحفظت، بس الملف مترفعش: '+e.message; }
+    }
+    toast(msg);
     C.visitDraft=null;
     await loadOverview();
     if(C.openPatient) C.openPatient=await api('/api/clinic/patient/'+C.openPatient.patient.id);
@@ -1759,6 +1994,151 @@ function stopPoll(){ if(C.poll) clearInterval(C.poll); C.poll=null; }
 </body>
 </html>`;
 
+/* ===================== شاشة الانتظار (تليفزيون العيادة) ===================== */
+const DISPLAY_HTML = `<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>عيادة النيل — شاشة الانتظار</title>
+<style>${BASE_CSS}
+html,body{height:100%;overflow:hidden;background:#062b29;color:#fff}
+#app{height:100vh;display:flex;flex-direction:column;padding:1.6vmin 2vmin;gap:1.4vmin}
+.dh{display:flex;align-items:center;justify-content:space-between;gap:2vmin;flex:0 0 auto}
+.dh .cn{font-size:clamp(16px,2.4vmin,34px);font-weight:800}
+.dh .cd{font-size:clamp(12px,1.5vmin,20px);color:#9fd3cc;margin-top:.3vmin}
+.dh .clk{font-size:clamp(22px,3.6vmin,56px);font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.dg{flex:1;display:grid;gap:1.4vmin;min-height:0}
+.dc{background:#fff;color:#0f172a;border-radius:1.6vmin;padding:1.7vmin 1.9vmin;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.dc .top{display:flex;align-items:baseline;justify-content:space-between;gap:1vmin;flex:0 0 auto}
+.dc .dn{font-size:clamp(14px,2.1vmin,30px);font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dc .dr{font-size:clamp(11px,1.4vmin,19px);color:#64748b;font-weight:700;flex:0 0 auto}
+.dc .now{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.5vmin;min-height:0;text-align:center}
+.dc .num{font-size:clamp(52px,19vmin,250px);font-weight:900;line-height:.82;color:#0f766e;font-variant-numeric:tabular-nums}
+.dc .who{font-size:clamp(20px,4.4vmin,62px);font-weight:800;line-height:1.1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dc .lbl{font-size:clamp(10px,1.3vmin,16px);color:#64748b;font-weight:700}
+.dc .nx{flex:0 0 auto;border-top:2px dashed #e2e8e6;padding-top:1.1vmin;display:flex;align-items:center;justify-content:space-between;gap:1vmin}
+.dc .n2{font-size:clamp(18px,2.9vmin,42px);font-weight:800;font-variant-numeric:tabular-nums}
+.dc .nm{font-size:clamp(13px,1.9vmin,26px);color:#475569;font-weight:700}
+.dc.idle .who{color:#94a3b8;font-size:clamp(16px,2.8vmin,38px);font-weight:700}
+.df{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;color:#7fb8b0;font-size:clamp(10px,1.2vmin,15px)}
+.dg.n1{grid-template-columns:1fr}
+.dg.n2{grid-template-columns:repeat(2,1fr)}
+.dg.n3{grid-template-columns:repeat(3,1fr)}
+.dg.n4{grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(2,1fr)}
+.dg.nx{grid-template-columns:repeat(auto-fit,minmax(26vmin,1fr));grid-auto-rows:1fr}
+.empty{flex:1;display:grid;place-items:center;text-align:center;color:#9fd3cc;font-size:clamp(18px,3vmin,40px);font-weight:700}
+.lock{position:fixed;inset:0;background:rgba(6,43,41,.97);display:none;place-items:center;padding:5vmin;z-index:20}
+.lock.on{display:grid}
+.lock .box{background:#fff;color:#0f172a;border-radius:2vmin;padding:3.4vmin;width:min(520px,92vw);text-align:center}
+.lock h2{font-size:clamp(16px,2.3vmin,26px)}
+.pin{display:flex;gap:10px;justify-content:center;direction:ltr;margin:18px 0}
+.pin input{width:56px;height:66px;text-align:center;font-size:26px;font-weight:700;border-radius:14px;border:1.5px solid #e2e8e6}
+.flash{animation:fl 1.1s ease}
+@keyframes fl{0%{background:#fef3c7}100%{background:#fff}}
+@media(max-width:900px){.dg.n3,.dg.n4{grid-template-columns:1fr;grid-template-rows:none}.dc .num{font-size:clamp(40px,13vmin,90px)}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div class="lock" id="lock"><div class="box">
+  <h2>شاشة الانتظار محتاجة تدخل بكود العيادة</h2>
+  <p class="small muted" style="margin:8px 0 0">الكود مرة واحدة بس، وهيفضل محفوظ على الجهاز.</p>
+  <div class="pin" id="pinbox"><input inputmode="numeric" maxlength="1"><input inputmode="numeric" maxlength="1"><input inputmode="numeric" maxlength="1"><input inputmode="numeric" maxlength="1"></div>
+  <div class="err" id="lerr"></div>
+  <button class="btn block" id="loginbtn">دخول</button>
+</div></div>
+<script>
+const D = { token: localStorage.getItem('cl_display_token')||'', state:null, sig:'', baseMin:null, baseAt:0, err:'' };
+const $ = s => document.querySelector(s);
+const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const DAYS=['الأحد','الاتنين','التلات','الأربع','الخميس','الجمعة','السبت'];
+const pad = n => String(n).padStart(2,'0');
+function dayName(d){ return DAYS[new Date(d+'T12:00:00Z').getUTCDay()]; }
+function fmtDate(d){ const p=String(d||'').split('-'); return p.length===3 ? (p[2]+'/'+p[1]) : ''; }
+function hmToMin(hm){ const p=String(hm||'0:0').split(':').map(Number); return (p[0]||0)*60+(p[1]||0); }
+function clockText(){
+  if(D.baseMin==null) return '--:--';
+  const mins = D.baseMin + Math.floor((Date.now()-D.baseAt)/60000);
+  const m = ((mins%1440)+1440)%1440;
+  return pad(Math.floor(m/60))+':'+pad(m%60);
+}
+function setLock(on){
+  const l=$('#lock');
+  if(on) l.classList.add('on'); else l.classList.remove('on');
+}
+function card(d){
+  const idle = !d.serving;
+  const nx = d.next ? ('<div><div class="lbl">التالي</div><div class="n2">'+d.next.no+' · <span class="nm">'+esc(d.next.name)+'</span></div></div>')
+                    : '<div><div class="lbl">التالي</div><div class="nm">مفيش حد مستني</div></div>';
+  return '<div class="dc'+(idle?' idle':'')+'">'+
+    '<div class="top"><div class="dn">'+esc(d.name)+'</div><div class="dr">'+esc(d.room||'')+'</div></div>'+
+    '<div class="now">'+
+      (idle
+        ? '<div class="who">مفيش حد بيتكشف دلوقتي</div>'
+        : '<div class="lbl">بيتكشف دلوقتي</div><div class="num">'+d.serving.no+'</div><div class="who">'+esc(d.serving.name)+'</div>')+
+    '</div>'+
+    '<div class="nx">'+nx+'<div class="lbl">'+d.waiting+' مستني</div></div>'+
+  '</div>';
+}
+function render(){
+  const s=D.state;
+  if(!s){ $('#app').innerHTML='<div class="empty">جارٍ التحميل...</div>'; return; }
+  const list=s.doctors||[];
+  const n=Math.min(list.length,4);
+  const cls = list.length===0 ? 'nx' : list.length===1 ? 'n1' : list.length===2 ? 'n2' : list.length===3 ? 'n3' : list.length===4 ? 'n4' : 'nx';
+  const grid = list.length
+    ? '<div class="dg '+cls+'">'+list.map(card).join('')+'</div>'
+    : '<div class="empty">مفيش عيادة شغالة دلوقتي — الشاشة هتتحدث لوحدها</div>';
+  $('#app').innerHTML =
+    '<div class="dh"><div><div class="cn">'+esc(s.clinic||'')+'</div>'+
+      '<div class="cd">'+esc(s.day||'')+' '+fmtDate(s.today)+' · شاشة الانتظار</div></div>'+
+      '<div class="clk" id="clk">'+clockText()+'</div></div>'+
+    grid+
+    '<div class="df"><div>الاسم الأول بس — من غير أي بيانات شخصية</div><div id="upd">آخر تحديث '+clockText()+'</div></div>';
+  const c=$('#clk'); if(c) c.textContent=clockText();
+}
+async function load(){
+  if(!D.token){ setLock(true); return; }
+  try{
+    const r=await fetch('/api/display/state',{headers:{'x-token':D.token}});
+    if(r.status===401){ setLock(true); return; }
+    if(!r.ok) return;
+    const j=await r.json();
+    setLock(false);
+    D.baseMin=hmToMin(j.now); D.baseAt=Date.now();
+    const sig=JSON.stringify(j.doctors)+'|'+j.day+'|'+j.today;
+    if(sig!==D.sig){ D.sig=sig; D.state=j; render(); }
+    else { const c=$('#clk'); if(c) c.textContent=clockText(); const u=$('#upd'); if(u) u.textContent='آخر تحديث '+clockText(); }
+  }catch(e){ /* الشبكة وقعت: نسيب آخر حالة معروضة زي ما هي */ }
+}
+async function doLogin(){
+  const pin=[...document.querySelectorAll('#pinbox input')].map(i=>i.value).join('');
+  const err=$('#lerr'); err.style.display='none';
+  try{
+    const r=await fetch('/api/clinic/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.error||'الكود غلط');
+    D.token=j.token; localStorage.setItem('cl_display_token',j.token);
+    D.sig=''; setLock(false); await load();
+  }catch(e){ err.textContent=e.message; err.style.display='block'; }
+}
+(function(){
+  const ins=[...document.querySelectorAll('#pinbox input')];
+  ins.forEach((el,i)=>{
+    el.addEventListener('input',()=>{ if(el.value && i<ins.length-1) ins[i+1].focus(); if(ins.every(x=>x.value)) doLogin(); });
+    el.addEventListener('keydown',e=>{ if(e.key==='Backspace' && !el.value && i>0) ins[i-1].focus(); });
+  });
+  $('#loginbtn').addEventListener('click',doLogin);
+  setInterval(load,5000);
+  setInterval(()=>{ const c=$('#clk'); if(c) c.textContent=clockText(); },1000);
+  load();
+})();
+</script>
+</body>
+</html>
+`;
+
 /* ===================== صفحة البداية ===================== */
 const LANDING_HTML = `<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -1872,6 +2252,7 @@ const server = http.createServer((req, res) => {
   if (p === '/' || p === '/index.html') return sendHtml(res, LANDING_HTML);
   if (p === '/m' || p === '/m/' || p === '/patient') return sendHtml(res, PATIENT_HTML);
   if (p === '/clinic' || p === '/clinic/' || p === '/dashboard') return sendHtml(res, CLINIC_HTML);
+  if (p === '/display' || p === '/display/' || p === '/tv') return sendHtml(res, DISPLAY_HTML);
   if (p === '/health') return sendJson(res, 200, { ok: true, clinic: CLINIC_NAME, today: todayStr(), now: nowHM() });
   res.writeHead(302, { Location: '/' });
   res.end();
